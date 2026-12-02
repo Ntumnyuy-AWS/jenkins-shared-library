@@ -1,0 +1,12 @@
+
+application:
+  name: task-manager
+  environment: development
+
+docker:
+  image: nsairun/task-manager-pipeline
+  tag: latest
+
+deployment:
+  replicas: 2
+  port: 8080
