@@ -1,14 +1,20 @@
 # Jenkins Shared Library
 
-A reusable Jenkins Shared Library created alongside the **Task Manager** CI/CD project. It demonstrates how to move common pipeline functionality out of individual `Jenkinsfile` files and into a centrally maintained library.
+A reusable Jenkins Shared Library built alongside the **Task Manager CI/CD project**. It moves common pipeline operations out of an application's `Jenkinsfile` and into centrally maintained Groovy steps.
 
 Repository: [jenkins-shared-library](https://github.com/Ntumnyuy-AWS/jenkins-shared-library)
 
 ## Why use a Shared Library?
 
-Without a Shared Library, teams often duplicate the same pipeline code across repositories. This makes maintenance harder: a correction may need to be repeated in several projects.
+A Shared Library helps avoid copying the same pipeline logic into multiple repositories. Reusable steps can be maintained in one place and consumed by Jenkins pipelines.
 
-A Shared Library centralizes reusable pipeline steps, Groovy helper classes, and supporting resources. Jenkins pipelines can then consume those capabilities.
+This library currently demonstrates three practical capabilities:
+
+- Building Docker images with both a build-number tag and a `latest` tag.
+- Testing SSH connectivity to an EC2 instance using Jenkins-managed SSH credentials.
+- Deploying a selected Docker image to an EC2 instance through Docker Compose.
+
+It also contains a YAML deployment resource that can be loaded by a pipeline step.
 
 ## Repository structure
 
@@ -16,7 +22,9 @@ A Shared Library centralizes reusable pipeline steps, Groovy helper classes, and
 jenkins-shared-library/
 ├── vars/
 │   ├── buildDockerImage.groovy
-│   └── loadDeploymentConfig.groovy
+│   ├── deployToEc2.groovy
+│   ├── loadDeploymentConfig.groovy
+│   └── testEc2Connection.groovy
 ├── src/
 │   └── org/
 │       └── company/
@@ -27,137 +35,190 @@ jenkins-shared-library/
         └── deployment.yaml
 ```
 
-### What each directory is for
-
 | Directory | Purpose |
 |---|---|
-| `vars/` | Defines globally accessible Pipeline steps. A file such as `buildDockerImage.groovy` can be called as `buildDockerImage(...)` when it defines `call()`. |
-| `src/` | Holds reusable Groovy classes, organized by package. |
-| `resources/` | Holds non-code files such as YAML, templates, and scripts that Pipeline code can load with `libraryResource()`. |
+| `vars/` | Pipeline steps that Jenkins exposes as global functions. |
+| `src/` | Reusable Groovy classes, organized by package. |
+| `resources/` | Supporting files, such as YAML configuration, loaded with `libraryResource()`. |
 
-## Included functionality
+## Pipeline steps
 
 ### 1. Build a Docker image
 
 File: `vars/buildDockerImage.groovy`
 
-The `buildDockerImage(imageName, imageTag)` step:
-
-- Uses `DockerHelper` to format the versioned image name.
-- Creates a second image tag using `latest`.
-- Runs `docker build` from the current Jenkins workspace.
-- Prints a message when the build completes.
-
-Example:
+Usage:
 
 ```groovy
-buildDockerImage('nsairun/task-manager-pipeline', '7')
+buildDockerImage('nsairun/task-manager', env.IMAGE_TAG)
 ```
 
-This builds and tags:
+The step uses `DockerHelper` to create two tags and runs Docker build from the current Jenkins workspace:
 
-```text
-nsairun/task-manager-pipeline:7
-nsairun/task-manager-pipeline:latest
+- `nsairun/task-manager:<BUILD_NUMBER>`
+- `nsairun/task-manager:latest`
+
+The Jenkins agent must have access to a Docker CLI, a Docker daemon, and a workspace containing the application's Dockerfile and build context.
+
+This step builds the images; Docker Hub authentication and pushing are handled separately by the application pipeline.
+
+### 2. Test the EC2 SSH connection
+
+File: `vars/testEc2Connection.groovy`
+
+Usage:
+
+```groovy
+testEc2Connection(
+    'EC2_PUBLIC_IP',
+    'ubuntu',
+    'aws-ec2-ssh'
+)
 ```
 
-**Prerequisites:** The Jenkins agent executing this step must have access to a Docker CLI and a Docker daemon, and the workspace must contain a valid Dockerfile and build context. This step builds images; it does not log in to a registry or push images.
+The step uses the Jenkins SSH Agent plugin and the configured SSH credential to connect to the remote host. It runs `whoami` and `hostname` as a basic connectivity check.
 
-### 2. Docker image-name helper
+The Jenkins environment must have:
 
-File: `src/org/company/docker/DockerHelper.groovy`
+- The SSH Agent plugin installed.
+- A Jenkins SSH private-key credential with the ID supplied to the function.
+- The EC2 host key already present in the configured `known_hosts` file.
+- Network access to the EC2 instance on TCP port 22.
 
-The helper class provides two static methods:
+Do not place private keys or passphrases in the repository.
 
-- `formatImageName(imageName, imageTag)` returns `imageName:imageTag`.
-- `getLatestImageName(imageName)` returns `imageName:latest`.
+### 3. Deploy the application to EC2
 
-Keeping this formatting logic in a class makes it independently reusable and keeps the Pipeline step focused on orchestration.
+File: `vars/deployToEc2.groovy`
 
-### 3. Load deployment configuration
+Usage:
+
+```groovy
+deployToEc2(
+    'EC2_PUBLIC_IP',
+    'ubuntu',
+    'aws-ec2-ssh',
+    env.DOCKER_IMAGE,
+    env.IMAGE_TAG,
+    '/home/ubuntu/task-manager-deployment'
+)
+```
+
+The step:
+
+1. Combines the image repository and tag.
+2. Opens an SSH session using the configured Jenkins SSH credential.
+3. Changes to the deployment directory on EC2.
+4. Pulls the requested image for the Compose `app` service.
+5. Recreates only the application service using `docker compose up -d --no-deps app`.
+
+The remote Compose file must use the `DOCKER_IMAGE` environment variable for the application image, for example:
+
+```yaml
+services:
+  app:
+    image: ${DOCKER_IMAGE}
+```
+
+The deployment function passes the versioned image name to the remote Compose commands. The `--no-deps` option avoids restarting the MySQL dependency during an application-only deployment.
+
+**Deployment assumptions:**
+
+- The deployment directory and Compose file already exist on EC2.
+- The remote user can run Docker Compose with `sudo`.
+- The EC2 instance can pull the image from Docker Hub. If the repository is private, configure registry authentication securely on EC2 before deployment.
+- The image tag has already been pushed successfully by the application pipeline.
+
+### 4. Load deployment configuration
 
 File: `vars/loadDeploymentConfig.groovy`
 
-The `loadDeploymentConfig()` step reads `resources/config/deployment.yaml` using Jenkins' `libraryResource()` Pipeline step, logs the loaded content, and returns it as a String.
-
-Example:
+Usage:
 
 ```groovy
 def deploymentConfig = loadDeploymentConfig()
 ```
 
-The resource currently contains example Task Manager application, Docker image, and deployment settings. Loading the YAML only reads and returns its contents; it does **not** deploy the application or create containers.
+The step reads `resources/config/deployment.yaml` with Jenkins' `libraryResource()` function and returns its contents as a String.
+
+Loading this resource does not parse or validate the YAML and does not trigger a deployment. The current deployment function receives its host, image, tag, and directory as arguments from the Jenkinsfile.
+
+## Docker helper class
+
+File: `src/org/company/docker/DockerHelper.groovy`
+
+The helper provides:
+
+- `formatImageName(imageName, imageTag)` — returns `imageName:imageTag`.
+- `getLatestImageName(imageName)` — returns `imageName:latest`.
+
+This keeps image-tag formatting separate from the Pipeline orchestration code.
 
 ## Configure the library in Jenkins
 
-1. Open **Manage Jenkins → System** (the exact menu label can vary by Jenkins version).
-2. Find **Global Pipeline Libraries** and add a library.
-3. Set the library name to `jenkins-shared-library`.
-4. Set the default version to `main`.
-5. Under **Modern SCM**, select **Git** and use this repository URL:
+In **Manage Jenkins → System → Global Pipeline Libraries**, configure the library:
 
-   `https://github.com/Ntumnyuy-AWS/jenkins-shared-library.git`
+| Setting | Value |
+|---|---|
+| Name | `jenkins-shared-library-task-managerApp` |
+| Default version | `main` |
+| Retrieval method | Modern SCM |
+| SCM | Git |
+| Repository URL | `https://github.com/Ntumnyuy-AWS/jenkins-shared-library.git` |
 
-6. Save the configuration.
-
-The repository is public, so Git credentials are not required for read access. If credentials are configured, use an appropriate GitHub credential—not a Docker Hub credential.
-
-## Use the library in a Jenkinsfile
-
-Load the library at the top of a Jenkinsfile:
+The name configured in Jenkins must match the name used in the application's Jenkinsfile:
 
 ```groovy
-@Library('jenkins-shared-library') _
-
-pipeline {
-    agent any
-
-    stages {
-        stage('Docker Build') {
-            steps {
-                script {
-                    buildDockerImage(
-                        'nsairun/task-manager-pipeline',
-                        env.BUILD_NUMBER
-                    )
-                }
-            }
-        }
-    }
-}
+@Library('jenkins-shared-library-task-managerApp') _
 ```
 
-The name inside `@Library(...)` must match the **Name** configured under Global Pipeline Libraries. The underscore tells Jenkins to load the library without assigning it to a variable.
+The repository can be read without credentials when public. If it is private, configure an appropriate GitHub credential for library retrieval. Do not use the Docker Hub credential for Git operations.
 
-To load the YAML resource, call:
+## How the Task Manager pipeline consumes this library
+
+The application repository imports the library and calls its steps:
 
 ```groovy
-def deploymentConfig = loadDeploymentConfig()
+@Library('jenkins-shared-library-task-managerApp') _
+
+// Build the versioned image and latest tag
+buildDockerImage(env.DOCKER_IMAGE, env.IMAGE_TAG)
+
+// Verify SSH access
+testEc2Connection('EC2_PUBLIC_IP', 'ubuntu', 'aws-ec2-ssh')
+
+// Deploy the versioned image
+deployToEc2(
+    'EC2_PUBLIC_IP',
+    'ubuntu',
+    'aws-ec2-ssh',
+    env.DOCKER_IMAGE,
+    env.IMAGE_TAG,
+    '/home/ubuntu/task-manager-deployment'
+)
 ```
 
-## How it is used in the Task Manager project
+The application repository retains project-specific logic such as Maven build and test, artifact verification, Docker Hub authentication, and image publishing. The shared library provides reusable Docker build, SSH test, and EC2 deployment steps.
 
-The library is configured in Jenkins and consumed by the Task Manager Multibranch Pipeline. The project's Jenkinsfile calls `buildDockerImage(...)` rather than calling the Docker build method in its project-local `scripts/pipelineLogic.groovy`.
+## Security and operational notes
 
-The existing pipeline-local logic remains responsible for the other project-specific operations, including application build/test, packaging, initialization, and Docker Hub publishing.
-
-## Important notes
-
-- The Docker build step tags the image with both the supplied tag and `latest`. Repeated builds can therefore replace the `latest` tag.
-- The library does not currently implement Docker registry authentication or image publishing.
-- The deployment YAML is an example resource, not an active deployment manifest.
-- Consumers using a pinned library version must update that version to receive later library changes. A centrally maintained library does not automatically update a consumer that remains pinned to an older revision.
-- Treat changes to shared functions carefully: one change can affect every pipeline that consumes the updated library version.
-- Avoid placing passwords, access tokens, or other secrets in this repository. Use Jenkins Credentials for secrets.
+- Store SSH private keys and Docker Hub tokens in Jenkins Credentials, not in Git.
+- Do not commit `.env` files, database passwords, access tokens, or private keys.
+- Restrict SSH ingress to trusted source addresses where practical.
+- Keep the EC2 host key verification enabled; do not disable strict host-key checking to work around configuration problems.
+- Treat Docker daemon access and Jenkins credentials as privileged resources.
+- The deployment step updates only the `app` Compose service; it intentionally does not recreate MySQL.
+- The image repository and tag must exist in the registry before the deployment step runs.
 
 ## Future improvements
 
 - Add automated tests for the Groovy helper and Pipeline steps.
-- Add input validation for Docker image names and tags.
+- Add input validation and clearer deployment health checks.
+- Parse and validate the YAML resource if it becomes the source of deployment configuration.
+- Add rollback support using a previously deployed image tag.
 - Introduce explicit library releases or version tags.
-- Add reusable steps for other common pipeline operations when more projects need them.
-- Parse and validate the deployment YAML when a real deployment workflow is introduced.
+- Add registry authentication handling only where it can be implemented without exposing credentials.
 
 ## Related project
 
-Task Manager Jenkins pipeline: [Ntumnyuy-AWS/task-manager-jenkins](https://github.com/Ntumnyuy-AWS/task-manager-jenkins)
+Task Manager application and Jenkins pipeline: [Ntumnyuy-AWS/task-manager-jenkins](https://github.com/Ntumnyuy-AWS/task-manager-jenkins)
