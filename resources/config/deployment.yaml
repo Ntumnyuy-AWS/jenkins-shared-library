@@ -1,12 +1,15 @@
 
 application:
   name: task-manager
-  environment: development
+  environment: production
 
 docker:
-  image: nsairun/task-manager-pipeline
+  image: nsairun/task-manager
   tag: latest
 
 deployment:
-  replicas: 2
+  host: 51.21.182.159
+  username: ubuntu
+  directory: /home/ubuntu/task-manager-deployment
   port: 8080
+  replicas: 1
